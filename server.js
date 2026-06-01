@@ -6,8 +6,20 @@ const dotenv = require("dotenv");
 const { spawn } = require("child_process");
 const path = require("path");
 const fs = require("fs");
+const { Pool } = require("pg");
 
 dotenv.config();
+
+// ─────────────────────────────────────────────
+// PostgreSQL – Connection Pool
+// ─────────────────────────────────────────────
+const pool = new Pool({
+  host: process.env.DB_HOST,
+  port: process.env.DB_PORT,
+  database: process.env.DB_NAME,
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+});
 
 const app = express();
 const PORT = process.env.PORT || 5109;
@@ -33,7 +45,7 @@ const storage = multer.diskStorage({
 });
 
 const fileFilter = (_req, file, cb) => {
-  const allowed = [".wav", ".mp3", ".m4a", ".webm", ".ogg", ".flac"];
+  const allowed = [".wav", ".mp3", ".m4a", ".webm", ".ogg", ".flac",".mp4"];
   const ext = path.extname(file.originalname).toLowerCase();
   if (allowed.includes(ext)) {
     cb(null, true);
@@ -52,13 +64,13 @@ const upload = multer({
 // Nodemailer – SMTP Transporter
 // ─────────────────────────────────────────────
 const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST || "192.168.198.10",
-  port: parseInt(process.env.SMTP_PORT) || 25,
-  secure: false,
-  tls: { rejectUnauthorized: false },
-  connectionTimeout: 3000, // Fail fast if offline
-  greetingTimeout: 3000,
-  socketTimeout: 3000,
+  host: process.env.SMTP_HOST || "smtp.gmail.com",
+  port: parseInt(process.env.SMTP_PORT) || 587,
+  secure: false, // TLS via STARTTLS on port 587
+  auth: {
+    user: process.env.MAIL_USER,
+    pass: process.env.MAIL_PASS,
+  },
 });
 
 // ─────────────────────────────────────────────
@@ -176,7 +188,7 @@ app.post(
     // Cleanup helper – always delete the temp file after processing
     const cleanup = () => {
       if (uploadedFile && fs.existsSync(uploadedFile.path)) {
-        fs.unlink(uploadedFile.path, () => {});
+        fs.unlink(uploadedFile.path, () => { });
       }
     };
 
@@ -206,27 +218,57 @@ app.post(
       // Step 3: Send email
       console.log(`[Mail] Sending MoM to: ${email}`);
       let emailSent = false;
+      let mailErrorMsg = null;
       try {
         await sendMomEmail({ to: email, meetingTitle, meetingDate, mom });
         console.log(`[Mail] Sent successfully.`);
         emailSent = true;
       } catch (mailError) {
-        console.error(`[Mail Error] Failed to send email to ${email}: ${mailError.message}`);
+        mailErrorMsg = mailError.message;
+        console.error(`[Mail Error]`, mailError.message);
       }
 
       // Cleanup temp file
       cleanup();
 
-      // Step 4: Respond to client
+      // Step 4: Save meeting to DB
+      const meetingResult = await pool.query(
+        `INSERT INTO meetings (meeting_title, meeting_date, receiver_email, audio_file_name)
+         VALUES ($1, $2, $3, $4) RETURNING id`,
+        [meetingTitle, meetingDate, email, uploadedFile.originalname]
+      );
+      const meetingId = meetingResult.rows[0].id;
+      console.log(`[DB] Meeting saved. ID: ${meetingId}`);
+
+      // Step 5: Save report to DB
+      await pool.query(
+        `INSERT INTO meeting_reports (meeting_id, transcript, mom_content, mail_status, mail_error, sent_at)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [
+          meetingId,
+          transcript,
+          mom,
+          emailSent ? 'Sent' : 'Failed',
+          emailSent ? null : mailErrorMsg,
+          emailSent ? new Date() : null,
+        ]
+      );
+      console.log(`[DB] Report saved. Mail status: ${emailSent ? 'Sent' : 'Failed'}`);
+
+      // Step 6: Respond to client
       return res.status(200).json({
         success: true,
-        message: "Transcription complete and MoM emailed successfully.",
+        message: emailSent
+          ? "Transcription complete and MoM emailed successfully."
+          : "Transcription complete. MoM saved but email failed.",
         data: {
           transcript,
           language,
           segments,
           mom,
           emailSentTo: email,
+          emailSent,
+          meetingId,
         },
       });
     } catch (err) {
@@ -326,6 +368,21 @@ app.get("/", (_req, res) => {
         <span class="path">/api/notes/upload-file</span>
         <span class="desc">Upload &amp; transcribe audio</span>
       </div>
+      <div class="endpoint">
+        <span class="method get">GET</span>
+        <span class="path">/api/dashboard/summary</span>
+        <span class="desc">Dashboard stats</span>
+      </div>
+      <div class="endpoint">
+        <span class="method get">GET</span>
+        <span class="path">/api/reports</span>
+        <span class="desc">All meeting reports</span>
+      </div>
+      <div class="endpoint">
+        <span class="method get">GET</span>
+        <span class="path">/api/reports/:id</span>
+        <span class="desc">Single report detail</span>
+      </div>
     </div>
     <div class="footer">Powered by <span>OpenAI Whisper</span> · Node.js · Express</div>
   </div>
@@ -338,6 +395,226 @@ app.get("/", (_req, res) => {
 // ─────────────────────────────────────────────
 app.get("/api/health", (_req, res) => {
   res.json({ status: "ok", service: "MeetWise Speech-to-Text Backend", port: PORT });
+});
+
+// ─────────────────────────────────────────────
+// Route: GET /api/dashboard/summary
+// ─────────────────────────────────────────────
+app.get("/api/dashboard/summary", async (_req, res) => {
+  try {
+    const total = await pool.query(`SELECT COUNT(*) FROM meetings`);
+    const sent = await pool.query(`SELECT COUNT(*) FROM meeting_reports WHERE mail_status = 'Sent'`);
+    const failed = await pool.query(`SELECT COUNT(*) FROM meeting_reports WHERE mail_status = 'Failed'`);
+    const latest = await pool.query(
+      `SELECT mr.id, m.meeting_title, mr.created_at
+       FROM meeting_reports mr
+       JOIN meetings m ON m.id = mr.meeting_id
+       ORDER BY mr.created_at DESC LIMIT 1`
+    );
+
+    res.json({
+      totalMeetings: parseInt(total.rows[0].count),
+      sentReports: parseInt(sent.rows[0].count),
+      failedReports: parseInt(failed.rows[0].count),
+      latestReport: latest.rows[0] || null,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// Route: GET /api/reports
+// ─────────────────────────────────────────────
+app.get("/api/reports", async (_req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT mr.id, m.meeting_title, m.meeting_date, m.receiver_email,
+              m.audio_file_name, mr.mail_status, mr.sent_at, mr.created_at, mr.transcript
+       FROM meeting_reports mr
+       JOIN meetings m ON m.id = mr.meeting_id
+       ORDER BY mr.created_at DESC`
+    );
+    res.json({ success: true, data: result.rows });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// New helper: generate missing reports for a specific date
+async function generateMissingReportsForDate(date) {
+  const start = new Date(date);
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(date);
+  end.setHours(23, 59, 59, 999);
+  const meetingsRes = await pool.query(
+    `SELECT m.id, m.meeting_title, m.meeting_date, m.receiver_email, m.audio_file_name
+     FROM meetings m
+     LEFT JOIN meeting_reports mr ON mr.meeting_id = m.id
+     WHERE m.meeting_date BETWEEN $1 AND $2 AND mr.id IS NULL`,
+    [start, end]
+  );
+  for (const meeting of meetingsRes.rows) {
+    const placeholder = '(Placeholder transcript)';
+    await pool.query(
+      `INSERT INTO meeting_reports (meeting_id, transcript, mom_content, mail_status, mail_error, sent_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [meeting.id, placeholder, 'Placeholder MoM', 'Generated', null, new Date()]
+    );
+    console.log(`Generated placeholder report for meeting ${meeting.id}`);
+  }
+}
+
+// ─────────────────────────────────────────────
+// Route: GET /api/reports/by-date?date=2026-05-20
+// ─────────────────────────────────────────────
+app.get("/api/reports/by-date", async (req, res) => {
+  try {
+    const dateStr = req.query.date;
+
+    // Validate date presence and format
+    if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid or missing date parameter. Expected format: YYYY-MM-DD."
+      });
+    }
+
+    // Prevent future-date fetching
+    const selectedDate = new Date(dateStr);
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    selectedDate.setHours(0, 0, 0, 0);
+
+    if (selectedDate > today) {
+      return res.status(400).json({
+        success: false,
+        message: "Future dates are not allowed for fetching reports."
+      });
+    }
+
+    // Generate missing placeholder reports for this date if meetings exist but reports don't
+    try {
+      await generateMissingReportsForDate(dateStr);
+    } catch (e) {
+      console.warn("Failed to generate missing reports: ", e.message);
+    }
+
+    // PostgreSQL Queries
+    // 1. Fetch Reports List
+    const reportsQuery = `
+      SELECT
+        mr.id,
+        m.meeting_title,
+        m.audio_file_name,
+        m.meeting_date,
+        mr.mail_status,
+        mr.created_at,
+        mr.sent_at
+      FROM meeting_reports mr
+      JOIN meetings m
+        ON mr.meeting_id = m.id
+      WHERE DATE(mr.created_at) = $1
+      ORDER BY mr.created_at DESC;
+    `;
+
+    // 2. Fetch Summary Statistics
+    const summaryQuery = `
+      SELECT
+        COUNT(*) AS total_meetings,
+        COUNT(*) FILTER (
+          WHERE mr.mail_status = 'Success' OR mr.mail_status = 'Sent'
+        ) AS reports_sent,
+        COUNT(*) FILTER (
+          WHERE mr.mail_status = 'Failed'
+        ) AS failed_reports
+      FROM meeting_reports mr
+      JOIN meetings m
+        ON mr.meeting_id = m.id
+      WHERE DATE(mr.created_at) = $1;
+    `;
+
+    // Run concurrently for performance optimization
+    const [reportsRes, summaryRes] = await Promise.all([
+      pool.query(reportsQuery, [dateStr]),
+      pool.query(summaryQuery, [dateStr])
+    ]);
+
+    const summaryRow = summaryRes.rows[0] || {};
+    const totalMeetings = parseInt(summaryRow.total_meetings || 0, 10);
+    const reportsSent = parseInt(summaryRow.reports_sent || 0, 10);
+    const failedReports = parseInt(summaryRow.failed_reports || 0, 10);
+
+    // Normalize reports mail_status to 'Success' / 'Failed' for enterprise display
+    const reports = reportsRes.rows.map(row => ({
+      ...row,
+      mail_status: (row.mail_status === 'Sent' || row.mail_status === 'Success') ? 'Success' : 'Failed'
+    }));
+
+    return res.status(200).json({
+      success: true,
+      summary: {
+        totalMeetings,
+        reportsSent,
+        failedReports
+      },
+      reports
+    });
+
+  } catch (err) {
+    console.error("[Error in /api/reports/by-date]", err.message);
+    return res.status(500).json({
+      success: false,
+      message: err.message || "Internal server error."
+    });
+  }
+});
+
+// Route: GET /api/reports/date/:date (YYYY-MM-DD)
+app.get("/api/reports/date/:date", async (req, res) => {
+  try {
+    const date = req.params.date;
+    await generateMissingReportsForDate(date);
+    const start = new Date(date);
+    start.setHours(0, 0, 0, 0);
+    const end = new Date(date);
+    end.setHours(23, 59, 59, 999);
+    const result = await pool.query(
+      `SELECT mr.id, m.meeting_title, m.meeting_date, m.receiver_email,
+              mr.transcript, mr.mom_content, mr.mail_status, mr.mail_error, mr.sent_at
+       FROM meeting_reports mr
+       JOIN meetings m ON m.id = mr.meeting_id
+       WHERE m.meeting_date BETWEEN $1 AND $2`,
+      [start, end]
+    );
+    res.json({ success: true, data: result.rows });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// Route: GET /api/reports/:id
+// ─────────────────────────────────────────────
+app.get("/api/reports/:id", async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT mr.id, m.meeting_title, m.meeting_date, m.receiver_email,
+              mr.transcript, mr.mom_content, mr.mail_status, mr.mail_error, mr.sent_at
+       FROM meeting_reports mr
+       JOIN meetings m ON m.id = mr.meeting_id
+       WHERE mr.id = $1`,
+      [req.params.id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Report not found." });
+    }
+
+    res.json({ success: true, data: result.rows[0] });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
 });
 
 // ─────────────────────────────────────────────
